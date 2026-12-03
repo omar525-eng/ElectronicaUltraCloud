@@ -1,10 +1,51 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 
+const ESTADOS = ["Pendiente", "Enviado", "Entregado", "Cancelado"];
+
+// Escapes special characters so what the user types can't break the search
 function escaparRegex(texto) {
   return texto.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Checks that a text looks like a MongoDB id (24 hexadecimal characters)
+function esIdValido(id) {
+  return typeof id === "string" && /^[a-f0-9]{24}$/i.test(id);
+}
+
+// Checks the data of a product and returns the list of errors
+function validarProducto(datos) {
+  const errores = [];
+  const nombre = typeof datos.nombre === "string" ? datos.nombre.trim() : "";
+  const marca = typeof datos.marca === "string" ? datos.marca.trim() : "";
+  const descripcion =
+    typeof datos.descripcion === "string" ? datos.descripcion.trim() : "";
+  const precio = Number(datos.precio);
+  const stock = Number(datos.stock);
+
+  if (!nombre) errores.push("El nombre es obligatorio");
+  if (!marca) errores.push("La marca es obligatoria");
+  if (!esIdValido(datos.idCategoria)) errores.push("Selecciona una categoría");
+  if (!Number.isFinite(precio) || precio <= 0) {
+    errores.push("El precio debe ser mayor a 0");
+  }
+  if (!Number.isInteger(stock) || stock < 0) {
+    errores.push("El stock debe ser un número entero de 0 o más");
+  }
+
+  const producto = {
+    nombre,
+    marca,
+    descripcion,
+    precio,
+    stock,
+    idCategoria: esIdValido(datos.idCategoria)
+      ? new ObjectId(datos.idCategoria)
+      : null,
+  };
+  return { errores, producto };
 }
 
 const app = express();
@@ -23,7 +64,21 @@ async function iniciar() {
     res.json({ ok: true, baseDeDatos: db.databaseName });
   });
 
-    // Query 1: products, with an optional search (?buscar=...)
+  // Categories list (for the dropdown in the product form)
+  app.get("/api/categorias", async (req, res) => {
+    try {
+      const categorias = await db
+        .collection("categorias")
+        .find({ activa: true })
+        .sort({ nombre: 1 })
+        .toArray();
+      res.json(categorias);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // Query 1: products, with an optional search (?buscar=...)
   app.get("/api/productos", async (req, res) => {
     try {
       const { buscar } = req.query;
@@ -54,6 +109,7 @@ async function iniciar() {
             $project: {
               nombre: 1,
               marca: 1,
+              idCategoria: 1,
               precio: 1,
               stock: 1,
               descripcion: 1,
@@ -63,6 +119,72 @@ async function iniciar() {
         ])
         .toArray();
       res.json(productos);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // CREATE a product
+  app.post("/api/productos", async (req, res) => {
+    try {
+      const { errores, producto } = validarProducto(req.body);
+      if (errores.length > 0) return res.status(400).json({ errores });
+
+      const categoria = await db
+        .collection("categorias")
+        .findOne({ _id: producto.idCategoria });
+      if (!categoria) {
+        return res.status(400).json({ errores: ["La categoría no existe"] });
+      }
+
+      const resultado = await db.collection("productos").insertOne(producto);
+      res.status(201).json({ _id: resultado.insertedId, ...producto });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // UPDATE a product
+  app.put("/api/productos/:id", async (req, res) => {
+    try {
+      if (!esIdValido(req.params.id)) {
+        return res.status(400).json({ errores: ["ID inválido"] });
+      }
+      const { errores, producto } = validarProducto(req.body);
+      if (errores.length > 0) return res.status(400).json({ errores });
+
+      const categoria = await db
+        .collection("categorias")
+        .findOne({ _id: producto.idCategoria });
+      if (!categoria) {
+        return res.status(400).json({ errores: ["La categoría no existe"] });
+      }
+
+      const resultado = await db
+        .collection("productos")
+        .updateOne({ _id: new ObjectId(req.params.id) }, { $set: producto });
+      if (resultado.matchedCount === 0) {
+        return res.status(404).json({ errores: ["Producto no encontrado"] });
+      }
+      res.json({ mensaje: "Producto actualizado" });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // DELETE a product
+  app.delete("/api/productos/:id", async (req, res) => {
+    try {
+      if (!esIdValido(req.params.id)) {
+        return res.status(400).json({ errores: ["ID inválido"] });
+      }
+      const resultado = await db
+        .collection("productos")
+        .deleteOne({ _id: new ObjectId(req.params.id) });
+      if (resultado.deletedCount === 0) {
+        return res.status(404).json({ errores: ["Producto no encontrado"] });
+      }
+      res.json({ mensaje: "Producto eliminado" });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
@@ -105,6 +227,49 @@ async function iniciar() {
         ])
         .toArray();
       res.json(pedidos);
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // UPDATE the status of an order
+  app.patch("/api/pedidos/:id/estado", async (req, res) => {
+    try {
+      if (!esIdValido(req.params.id)) {
+        return res.status(400).json({ errores: ["ID inválido"] });
+      }
+      const { estado } = req.body;
+      if (!ESTADOS.includes(estado)) {
+        return res.status(400).json({ errores: ["Estado inválido"] });
+      }
+
+      const resultado = await db
+        .collection("pedidos")
+        .updateOne({ _id: new ObjectId(req.params.id) }, { $set: { estado } });
+      if (resultado.matchedCount === 0) {
+        return res.status(404).json({ errores: ["Pedido no encontrado"] });
+      }
+      res.json({ mensaje: "Estado actualizado" });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  // DELETE an order (only if it is cancelled)
+  app.delete("/api/pedidos/:id", async (req, res) => {
+    try {
+      if (!esIdValido(req.params.id)) {
+        return res.status(400).json({ errores: ["ID inválido"] });
+      }
+      const resultado = await db
+        .collection("pedidos")
+        .deleteOne({ _id: new ObjectId(req.params.id), estado: "Cancelado" });
+      if (resultado.deletedCount === 0) {
+        return res.status(400).json({
+          errores: ["Solo se pueden eliminar pedidos cancelados"],
+        });
+      }
+      res.json({ mensaje: "Pedido eliminado" });
     } catch (err) {
       res.status(500).json({ error: err.message });
     }
